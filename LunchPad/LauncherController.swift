@@ -161,7 +161,6 @@ final class LauncherController: ObservableObject {
         store.startObservingApplicationChanges()
         store.startObservingSystemLaunches()
         store.startObservingAppStoreDownloads()
-        preWarmWallpaperCache()
         rebuildPanels()
         setupAnimator()
         if silently {
@@ -1089,18 +1088,6 @@ final class LauncherController: ObservableObject {
 
     // MARK: - Display / Panels
 
-    private func preWarmWallpaperCache() {
-        let blurRadius = UserDefaults.standard.double(forKey: "background-blur-radius")
-        let requests = NSScreen.screens.map { screen in
-            (backgroundImage.url ?? NSWorkspace.shared.desktopImageURL(for: screen), screen.frame.size)
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            for (url, size) in requests {
-                _ = LauncherWallpaperCache.shared.image(for: url, screenSize: size, blurRadius: blurRadius)
-            }
-        }
-    }
-
     private func rebuildPanels() {
         diagnosticRecord("panel", "rebuild-start existing=\(panels.count) mode=\(displayMode) screens=\(NSScreen.screens.count)")
         closeFolderRenameDialog()
@@ -1121,6 +1108,7 @@ final class LauncherController: ObservableObject {
         rawGestureGeneration = nil
         store.resetAdaptiveGrid()
         refreshDisplayOptions()
+        backgroundImage.refreshWallpapers()
         guard let screen = presentationScreen() else {
             panels = []; panelDisplayID = nil
             diagnosticRecord("error", "rebuild-no-screen")
@@ -1143,7 +1131,7 @@ final class LauncherController: ObservableObject {
         // short menu bar. Give those displays a baseline drop similar to what
         // the notch provides, so the search box sits at a consistent height.
         let topObstruction = max(menuBarH, safe.top > 0 ? safe.top : 34)
-        let systemWallpaperURL = { NSWorkspace.shared.desktopImageURL(for: screen) }
+        let systemWallpaperURL = { [backgroundImage] in backgroundImage.systemWallpaperURL(for: screen) }
         let screenCenter = CGPoint(x: screen.frame.midX, y: screen.frame.midY)
         presentationScreenCenter = screenCenter
         // One full-screen window. It spans the whole display including the
@@ -1298,7 +1286,11 @@ final class LauncherController: ObservableObject {
         let outsideActiveSpace = panelsOutsideActiveSpace
         let needsRebuild = panels.isEmpty || panelDisplayID != requestedDisplayID || outsideActiveSpace
         diagnosticRecord("panel", "prepare mode=\(displayMode) requested=\(requestedDisplayID) current=\(panelDisplayID ?? -1) panels=\(panels.count) outsideActiveSpace=\(outsideActiveSpace) rebuild=\(needsRebuild)")
-        if needsRebuild { rebuildPanels() }
+        if needsRebuild {
+            rebuildPanels()
+        } else if backgroundImage.url == nil {
+            backgroundImage.refreshWallpapers()
+        }
     }
 
     private var displayMode: String { UserDefaults.standard.string(forKey: "display-mode") ?? "active" }
@@ -1322,7 +1314,7 @@ final class LauncherController: ObservableObject {
 
     var backgroundPreviewURL: URL? {
         guard let screen = presentationScreen() else { return nil }
-        return NSWorkspace.shared.desktopImageURL(for: screen)
+        return backgroundImage.systemWallpaperURL(for: screen)
     }
 
     func refreshAccessibilityPermission() {

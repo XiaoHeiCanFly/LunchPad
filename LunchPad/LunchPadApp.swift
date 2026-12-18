@@ -198,6 +198,7 @@ struct LauncherSettingsView: View {
         controller.refreshAccessibilityPermission()
         controller.refreshLoginItemStatus()
         controller.refreshDisplayOptions()
+        controller.backgroundImage.refreshWallpapers()
     }
 }
 
