@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct LunchPadApp: App {
@@ -12,6 +13,7 @@ struct LunchPadApp: App {
             LauncherSettingsView()
                 .environmentObject(LauncherController.shared.store)
                 .environmentObject(LauncherController.shared)
+                .environmentObject(LauncherController.shared.backgroundImage)
         }
     }
 }
@@ -42,9 +44,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Dock icon, or menu bar) — never as a surprise window at startup,
         // whether the app was started at login or opened by hand.
         LauncherController.shared.start(silently: true)
-        DispatchQueue.main.async {
-            NSApp.windows.forEach { $0.orderOut(nil) }
-        }
     }
 
     func applicationShouldRestoreApplicationState(_ app: NSApplication) -> Bool {
@@ -134,35 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // selector 名给“设置”类菜单项自动加齿轮图标，且不受
     // NSMenuEnableActionImages 控制（已实测确认）。
     @objc private func showPreferences() {
-        NSApp.activate(ignoringOtherApps: true)
-        // 尝试多种方式打开 Settings scene：
-        // 1. 通过 ⌘, 菜单项（最可靠）
-        // 2. 通过 showSettingsWindow: selector
-        // 3. 通过 "Settings"/"设置" 标题匹配已存在的窗口
-        if let item = Self.settingsMenuItem(in: NSApp.mainMenu), let action = item.action {
-            _ = NSApp.sendAction(action, to: item.target, from: nil)
-        } else {
-            _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: self)
-        }
-        // SwiftUI Settings scene 可能异步创建窗口，多帧重试。
-        let controller = LauncherController.shared
-        for delay in [0.0, 0.15, 0.35, 0.6] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                controller.presentSettingsAboveLauncher()
-            }
-        }
-    }
-
-    /// Recursively finds the "Settings…" menu item (⌘,) SwiftUI generates for
-    /// the app's `Settings` scene. Matched by key equivalent because it is
-    /// stable across localizations, unlike the item's localized title.
-    private static func settingsMenuItem(in menu: NSMenu?) -> NSMenuItem? {
-        guard let menu else { return nil }
-        for item in menu.items {
-            if item.keyEquivalent == "," { return item }
-            if let submenu = item.submenu, let found = settingsMenuItem(in: submenu) { return found }
-        }
-        return nil
+        LauncherController.shared.showSettings()
     }
 
     @objc private func terminateApplication() {
@@ -180,20 +151,235 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-private struct LauncherSettingsView: View {
+/// The Settings scene owns this window. Each tab can change its title, so
+/// capture the host directly when SwiftUI attaches the settings content.
+private struct SettingsWindowReader: NSViewRepresentable {
+    final class Reader: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            LauncherController.shared.registerSettingsWindow(window)
+        }
+    }
+
+    func makeNSView(context: Context) -> Reader { Reader() }
+    func updateNSView(_ view: Reader, context: Context) {}
+}
+
+struct LauncherSettingsView: View {
+    @EnvironmentObject private var controller: LauncherController
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView {
+            Tab("通用", systemImage: "gearshape") {
+                GeneralSettings()
+            }
+            Tab("布局与外观", systemImage: "square.grid.3x3") {
+                AppearanceSettings()
+            }
+            Tab("Dock 预览", systemImage: "macwindow.on.rectangle") {
+                DockPreviewSettings()
+            }
+            Tab("数据与诊断", systemImage: "externaldrive") {
+                DataSettings()
+            }
+        }
+        .frame(width: 560, height: 520)
+        .background { SettingsWindowReader() }
+        .formStyle(.grouped)
+        .onAppear(perform: refreshStatus)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshStatus() }
+        }
+    }
+
+    private func refreshStatus() {
+        controller.refreshAccessibilityPermission()
+        controller.refreshLoginItemStatus()
+        controller.refreshDisplayOptions()
+    }
+}
+
+private struct GeneralSettings: View {
+    @EnvironmentObject private var controller: LauncherController
+    @AppStorage("show-dock-icon") private var showDockIcon = true
+    @AppStorage("show-menu-bar-icon") private var showMenuBarIcon = true
+    @AppStorage("keyboard-shortcut-key-code") private var shortcutKeyCode = kVK_F4
+    @AppStorage("keyboard-shortcut-modifiers") private var shortcutModifiers = 0
+    @AppStorage("keyboard-shortcut-label") private var shortcutLabel = "F4"
+    @AppStorage("display-mode") private var displayMode = "active"
+    @AppStorage("fixed-display-id") private var fixedDisplayID = 0
+
+    var body: some View {
+        Form {
+            Section("打开启动台") {
+                HStack {
+                    Text("全局快捷键")
+                    Spacer()
+                    ShortcutRecorder(
+                        keyCode: $shortcutKeyCode,
+                        modifiers: $shortcutModifiers,
+                        label: $shortcutLabel
+                    ) { keyCode, modifiers, label in
+                        controller.setKeyboardShortcut(keyCode: keyCode, modifiers: UInt32(modifiers), label: label)
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("全局快捷键")
+                    .help("点击后按下新的快捷键，按 Esc 取消")
+                }
+                LabeledContent("触控板四指捏合") {
+                    if controller.accessibilityPermissionGranted {
+                        Label("已启用", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("允许辅助功能…") { controller.requestAccessibilityPermission() }
+                    }
+                }
+                Toggle("登录时自动启动", isOn: Binding(
+                    get: { controller.loginItemEnabled },
+                    set: { controller.setLaunchAtLogin($0) }
+                ))
+                if controller.loginItemStatus == .requiresApproval {
+                    LabeledContent("请在系统设置中批准登录项") {
+                        Button("打开系统设置") {
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!)
+                        }
+                    }
+                }
+            }
+
+            Section("应用图标") {
+                Toggle("在 Dock 中显示", isOn: $showDockIcon)
+                    .onChange(of: showDockIcon) { _, visible in
+                        controller.setDockIconVisible(visible)
+                    }
+                Toggle("在菜单栏中显示", isOn: $showMenuBarIcon)
+                if !showDockIcon && !showMenuBarIcon {
+                    Text("仍可使用 \(shortcutLabel) 打开 LunchPad。")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("显示器") {
+                Picker("启动台显示位置", selection: $displayMode) {
+                    Text("跟随鼠标指针").tag("active")
+                    Text("固定显示器").tag("fixed")
+                }
+                .onChange(of: displayMode) { _, mode in
+                    if mode == "fixed", fixedDisplayID == 0, let first = controller.displayOptions.first {
+                        fixedDisplayID = first.id
+                    }
+                    controller.setDisplayMode(mode)
+                }
+                if displayMode == "fixed" {
+                    Picker("固定显示器", selection: Binding(
+                        get: { fixedDisplayID },
+                        set: { controller.setFixedDisplayID($0) }
+                    )) {
+                        if !controller.displayOptions.contains(where: { $0.id == fixedDisplayID }) {
+                            Text("未连接，暂时跟随鼠标指针").tag(fixedDisplayID)
+                        }
+                        ForEach(controller.displayOptions) { display in
+                            Text(display.name).tag(display.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct AppearanceSettings: View {
     @EnvironmentObject private var store: LauncherStore
     @EnvironmentObject private var controller: LauncherController
+    @EnvironmentObject private var backgroundImage: LauncherBackgroundImage
     @AppStorage("grid-columns") private var columns = 7
     @AppStorage("grid-rows") private var rows = 5
     @AppStorage("icon-size") private var iconSize = 104.0
-    @AppStorage("background-blur-radius") private var backgroundBlurRadius = 34.0
-    @AppStorage("show-dock-icon") private var showDockIcon = true
-    @AppStorage("show-menu-bar-icon") private var showMenuBarIcon = true
-    @AppStorage("keyboard-shortcut-key-code") private var keyboardShortcutKeyCode = kVK_F4
-    @AppStorage("keyboard-shortcut-modifiers") private var keyboardShortcutModifiers = 0
-    @AppStorage("keyboard-shortcut-label") private var keyboardShortcutLabel = "F4"
-    @AppStorage("display-mode") private var displayMode = "active"
-    @AppStorage("fixed-display-id") private var fixedDisplayID = 0
+    @AppStorage("background-blur-radius") private var blurRadius = 34.0
+    @State private var choosingBackground = false
+    @State private var showsImportError = false
+    @State private var importError = ""
+
+    var body: some View {
+        Form {
+            Section("应用网格") {
+                Stepper("每行 \(columns) 个应用", value: $columns, in: 5...10)
+                Stepper("每页 \(rows) 行", value: $rows, in: 3...7)
+                SettingsSlider("图标大小", value: $iconSize, range: 64...112, step: 4)
+            }
+
+            Section("排序") {
+                Picker("排序方式", selection: $store.sortMode) {
+                    Text("自定义").tag(SortMode.custom)
+                    Text("名称").tag(SortMode.name)
+                    Text("安装时间").tag(SortMode.installDate)
+                    Text("使用频率").tag(SortMode.frequency)
+                }
+                if store.sortMode == .installDate {
+                    Picker("安装顺序", selection: $store.installSortAscending) {
+                        Text("最早安装的在前").tag(true)
+                        Text("最近安装的在前").tag(false)
+                    }
+                }
+            }
+
+            Section("启动台背景") {
+                HStack(spacing: 16) {
+                    LauncherBackdrop(
+                        systemWallpaperURL: { controller.backgroundPreviewURL },
+                        screenSize: CGSize(width: 128, height: 80)
+                    )
+                    .frame(width: 128, height: 80)
+                    .environment(\.colorScheme, .dark)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(0.12)) }
+                    .accessibilityLabel("背景预览")
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(backgroundImage.name ?? "跟随系统壁纸")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(backgroundImage.name ?? "跟随系统壁纸")
+                        HStack {
+                            Button("选择图片…") { choosingBackground = true }
+                            if backgroundImage.url != nil {
+                                Button("恢复系统壁纸") { backgroundImage.useSystemWallpaper() }
+                            }
+                            if backgroundImage.isImporting {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .accessibilityLabel("正在导入图片")
+                            }
+                        }
+                        .disabled(backgroundImage.isImporting)
+                    }
+                }
+                SettingsSlider("背景模糊度", value: $blurRadius, range: 0...64, step: 2)
+            }
+        }
+        .fileImporter(isPresented: $choosingBackground, allowedContentTypes: [.image]) { result in
+            Task {
+                do {
+                    try await backgroundImage.importImage(from: result.get())
+                } catch {
+                    importError = error.localizedDescription
+                    showsImportError = true
+                }
+            }
+        }
+        .alert("无法更换背景图片", isPresented: $showsImportError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(importError)
+        }
+    }
+}
+
+private struct DockPreviewSettings: View {
+    @EnvironmentObject private var controller: LauncherController
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("dock-hover-expose") private var dockHoverExpose = true
     @AppStorage("hover-open-delay") private var hoverOpenDelay = 0.2
     @AppStorage("buffer-from-dock") private var bufferFromDock = -20.0
@@ -207,196 +393,46 @@ private struct LauncherSettingsView: View {
 
     var body: some View {
         Form {
-            Section("打开方式") {
-                LabeledContent("全局键盘快捷键") {
-                    ShortcutRecorder(
-                        keyCode: $keyboardShortcutKeyCode,
-                        modifiers: $keyboardShortcutModifiers,
-                        label: $keyboardShortcutLabel
-                    ) { keyCode, modifiers, label in
-                        controller.setKeyboardShortcut(
-                            keyCode: keyCode,
-                            modifiers: UInt32(modifiers),
-                            label: label
-                        )
+            Section {
+                Toggle("悬停在 Dock 图标上时预览窗口", isOn: $dockHoverExpose)
+                if dockHoverExpose && !controller.accessibilityPermissionGranted {
+                    LabeledContent("识别 Dock 悬停") {
+                        Button("允许辅助功能…") { controller.requestAccessibilityPermission() }
                     }
                 }
-                HStack {
-                    LabeledContent("触控板捏合") {
-                        Text(controller.accessibilityPermissionGranted ? "辅助功能已允许" : "需要辅助功能权限")
-                            .foregroundStyle(controller.accessibilityPermissionGranted ? .green : .secondary)
-                    }
-                    if !controller.accessibilityPermissionGranted {
-                        Button("授权") { controller.requestAccessibilityPermission() }
+                if dockHoverExpose && !screenRecordingGranted {
+                    LabeledContent("显示窗口内容") {
+                        Button("允许屏幕录制…") { requestScreenRecordingPermission() }
                     }
                 }
             }
-            Section("系统") {
-                Toggle("在 Dock 中显示 LunchPad", isOn: $showDockIcon)
-                    .onChange(of: showDockIcon) { _, visible in
-                        controller.setDockIconVisible(visible)
-                    }
-                Toggle("显示菜单栏图标", isOn: $showMenuBarIcon)
-                Toggle("登录时自动启动", isOn: Binding(
-                    get: { controller.loginItemEnabled },
-                    set: { controller.setLaunchAtLogin($0) }
-                ))
-                if controller.loginItemStatus == .requiresApproval {
-                    HStack(spacing: 8) {
-                        Text("已设置，还需在系统设置中批准后才会在登录时启动。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Button("打开系统设置") {
-                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!)
-                        }
-                        .controlSize(.small)
-                    }
-                }
-                Picker("启动台显示位置", selection: $displayMode) {
-                    Text("当前活动显示器").tag("active")
-                    Text("固定显示器").tag("fixed")
-                }
-                .onChange(of: displayMode) { _, mode in
-                    if mode == "fixed", fixedDisplayID == 0,
-                       let first = controller.displayOptions.first {
-                        fixedDisplayID = first.id
-                        controller.setFixedDisplayID(first.id)
-                    }
-                    controller.setDisplayMode(mode)
-                }
-                if displayMode == "fixed" {
-                    Picker("显示器", selection: $fixedDisplayID) {
-                        ForEach(controller.displayOptions) { display in
-                            Text(display.name).tag(display.id)
-                        }
-                    }
-                    .onChange(of: fixedDisplayID) { _, id in
-                        controller.setFixedDisplayID(id)
-                    }
-                }
-                if !showDockIcon && !showMenuBarIcon {
-                    Text("Dock 和菜单栏图标都隐藏后，仍可用 \(keyboardShortcutLabel) 或四指捏合打开 LunchPad。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Section("Dock 悬停") {
-                Toggle("悬停 Dock 图标显示窗口", isOn: $dockHoverExpose)
-                LabeledContent("悬停延迟") {
-                    Slider(value: $hoverOpenDelay, in: 0.1...1.5, step: 0.1)
-                        .frame(width: 180)
-                    Text("\(hoverOpenDelay, specifier: "%.1f") 秒")
-                        .monospacedDigit()
-                        .frame(width: 52, alignment: .trailing)
-                }
-                LabeledContent("与 Dock 的间距") {
-                    Slider(value: Binding(
-                        get: { bufferFromDock + 20 },
-                        set: { bufferFromDock = $0 - 20 }
-                    ), in: -40...40, step: 1)
-                        .frame(width: 180)
-                    Text("\(Int(bufferFromDock + 20))")
-                        .monospacedDigit()
-                        .frame(width: 32, alignment: .trailing)
-                }
+
+            Section("预览面板") {
+                SettingsSlider("悬停延迟", value: $hoverOpenDelay, range: 0.1...1.5, step: 0.1,
+                               displayValue: Text("\(hoverOpenDelay, specifier: "%.1f") 秒"))
+                SettingsSlider("与 Dock 的间距", value: Binding(
+                    get: { bufferFromDock + 20 },
+                    set: { bufferFromDock = $0 - 20 }
+                ), range: -40...40, step: 1)
                 .onChange(of: bufferFromDock) { _, _ in
                     DockPreviewPanel.shared.refreshDockSpacing()
                 }
                 Toggle("显示应用名称", isOn: $showAppName)
                 Toggle("显示动画", isOn: $showAnimations)
-                Toggle("包含最小化与隐藏的窗口", isOn: $includeHiddenWindows)
+            }
+            .disabled(!dockHoverExpose)
+
+            Section("窗口筛选") {
+                Toggle("包含最小化和隐藏的窗口", isOn: $includeHiddenWindows)
                 Toggle("仅显示当前桌面的窗口", isOn: $showCurrentSpaceOnly)
                 Toggle("仅显示当前显示器的窗口", isOn: $showCurrentMonitorOnly)
-                Toggle("单窗口应用不显示预览", isOn: $ignoreSingleWindowApps)
-                HStack {
-                    LabeledContent("窗口预览权限") {
-                        Text(screenRecordingGranted ? "屏幕录制已允许" : "需要屏幕录制权限")
-                            .foregroundStyle(screenRecordingGranted ? .green : .secondary)
-                    }
-                    if !screenRecordingGranted {
-                        Button("授权") { requestScreenRecordingPermission() }
-                    }
-                }
-                Text("鼠标停留在 Dock 中正在运行的应用图标上，会在图标旁显示该应用的窗口预览；点击窗口切换到该窗口，移开鼠标自动关闭。辅助功能权限用于识别 Dock 悬停，屏幕录制权限用于生成窗口预览图。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Toggle("跳过只有一个窗口的应用", isOn: $ignoreSingleWindowApps)
             }
-            Section("应用与布局") {
-                Stepper("每行 \(columns) 个应用", value: $columns, in: 5...10)
-                Stepper("每页 \(rows) 行", value: $rows, in: 3...7)
-                LabeledContent("图标大小") {
-                    Slider(value: $iconSize, in: 64...112, step: 4)
-                        .frame(width: 180)
-                    Text("\(Int(iconSize))")
-                        .monospacedDigit()
-                        .frame(width: 28, alignment: .trailing)
-                }
-                Picker("排序方式", selection: $store.sortMode) {
-                    Text("自定义").tag(SortMode.custom)
-                    Text("名称").tag(SortMode.name)
-                    Text("安装时间").tag(SortMode.installDate)
-                    Text("使用频率").tag(SortMode.frequency)
-                }
-                if store.sortMode == .installDate {
-                    Picker("安装时间方向", selection: $store.installSortAscending) {
-                        Text("正序（最早的在前）").tag(true)
-                        Text("倒序（最近的在前）").tag(false)
-                    }
-                }
-                Button("重新扫描应用") { store.scanApplications() }
-            }
-            Section("外观") {
-                LabeledContent("背景模糊度") {
-                    Slider(value: $backgroundBlurRadius, in: 0...64, step: 2)
-                        .frame(width: 180)
-                    Text("\(Int(backgroundBlurRadius))")
-                        .monospacedDigit()
-                        .frame(width: 28, alignment: .trailing)
-                }
-                Text("拖动滑块时，启动台背景会实时更新。背景始终不透明，不会显示后方窗口轮廓。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            Section("数据") {
-                HStack {
-                    Button("备份布局…") { store.exportLayout() }
-                    Button("恢复布局…") { store.importLayout() }
-                }
-                Button("重新显示已隐藏的应用") { store.restoreHiddenApplications() }
-            }
-            Section("诊断日志") {
-                LabeledContent("日志文件") {
-                    Text("launcher.log")
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-                HStack {
-                    Button("在访达中显示") { controller.revealDiagnosticLog() }
-                    Button("复制最近日志") { controller.copyDiagnosticLog() }
-                    Button("清除") { controller.clearDiagnosticLog() }
-                }
-                Text("自动记录打开触发、显示器选择、窗口创建、显示动画及延迟可见性检查。日志最多保留当前和上一次各 2 MB；再次出现打开后不显示时，直接复制最近日志即可。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Text(controller.diagnosticLogPath)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .textSelection(.enabled)
-            }
-            Section {
-                Text("辅助功能权限用于优先拦截全局快捷键，并读取触控板四个原始触点。四指捏合的透明度与缩放会根据触点距离连续跟随手指。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+            .disabled(!dockHoverExpose)
         }
-        .formStyle(.grouped)
-        .padding(20)
-        .frame(width: 540, height: 620)
-        .onAppear {
-            controller.refreshAccessibilityPermission()
-            controller.refreshLoginItemStatus()
-            controller.refreshDisplayOptions()
-            screenRecordingGranted = CGPreflightScreenCaptureAccess()
+        .onAppear { screenRecordingGranted = CGPreflightScreenCaptureAccess() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { screenRecordingGranted = CGPreflightScreenCaptureAccess() }
         }
     }
 
@@ -406,6 +442,79 @@ private struct LauncherSettingsView: View {
             for _ in 0..<20 where !screenRecordingGranted {
                 try? await Task.sleep(for: .milliseconds(500))
                 screenRecordingGranted = CGPreflightScreenCaptureAccess()
+            }
+        }
+    }
+}
+
+private struct SettingsSlider: View {
+    let label: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let displayValue: Text?
+
+    init(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, displayValue: Text? = nil) {
+        self.label = label
+        _value = value
+        self.range = range
+        self.step = step
+        self.displayValue = displayValue
+    }
+
+    var body: some View {
+        LabeledContent(label) {
+            Slider(value: $value, in: range, step: step)
+                .frame(width: 180)
+                .accessibilityLabel(label)
+            (displayValue ?? Text("\(Int(value))"))
+                .monospacedDigit()
+                .frame(width: 52, alignment: .trailing)
+        }
+    }
+}
+
+private struct DataSettings: View {
+    @EnvironmentObject private var store: LauncherStore
+    @EnvironmentObject private var controller: LauncherController
+
+    var body: some View {
+        Form {
+            Section("应用管理") {
+                LabeledContent("已安装的应用") {
+                    Button(store.isScanning ? "正在扫描…" : "重新扫描") { store.scanApplications() }
+                        .disabled(store.isScanning)
+                }
+                LabeledContent("已隐藏的应用") {
+                    Button("全部重新显示") { store.restoreHiddenApplications() }
+                }
+            }
+
+            Section("布局备份") {
+                HStack {
+                    Button("备份布局…") { store.exportLayout() }
+                    Button("恢复布局…") { store.importLayout() }
+                }
+                Text("备份包含应用排列、文件夹、自定义名称和隐藏列表。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("诊断日志") {
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent("launcher.log") {
+                        Button("在访达中显示") { controller.revealDiagnosticLog() }
+                    }
+                    Text(controller.diagnosticLogPath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                HStack {
+                    Button("复制最近日志") { controller.copyDiagnosticLog() }
+                    Spacer()
+                    Button("清除日志", role: .destructive) { controller.clearDiagnosticLog() }
+                }
             }
         }
     }

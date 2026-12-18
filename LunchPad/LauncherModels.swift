@@ -114,11 +114,9 @@ final class LauncherStore: ObservableObject {
         didSet {
             guard oldValue != openFolderID else { return }
             selectedFolderApplicationID = nil
-            isEditingFolderName = false
         }
     }
     @Published private(set) var selectedFolderApplicationID: String?
-    var isEditingFolderName = false
     @Published var folderOverlayIsDimmed = false
     @Published var optionIsPressed = false
     @Published var isScanning = true
@@ -851,7 +849,9 @@ final class LauncherStore: ObservableObject {
             return false
         }), case .folder(var folder) = entries[index] else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        folder.name = trimmed.isEmpty ? "文件夹" : trimmed
+        let newName = trimmed.isEmpty ? "文件夹" : trimmed
+        guard folder.name != newName else { return }
+        folder.name = newName
         entries[index] = .folder(folder)
         save()
     }

@@ -39,7 +39,7 @@ nonisolated final class LauncherWallpaperCache: @unchecked Sendable {
             kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
             kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary) else { return nil }
-        let base = NSImage(cgImage: thumbnail, size: screenSize)
+        let base = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
         guard blurRadius > 0.5 else {
             cache.setObject(base, forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height)
             return base
@@ -555,6 +555,98 @@ struct ContentView: View {
     }
 }
 
+struct FolderRenameDialog: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @FocusState private var nameIsFocused: Bool
+    @State private var name: String
+    let onCancel: () -> Void
+    let onSave: (String) -> Void
+
+    init(name: String, onCancel: @escaping () -> Void, onSave: @escaping (String) -> Void) {
+        _name = State(initialValue: name)
+        self.onCancel = onCancel
+        self.onSave = onSave
+    }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        let card = RoundedRectangle(cornerRadius: 24)
+        let field = RoundedRectangle(cornerRadius: 11)
+
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 42, height: 42)
+                    .background(
+                        Color(red: 0.23, green: 0.46, blue: 0.91).gradient,
+                        in: RoundedRectangle(cornerRadius: 12)
+                    )
+                    .accessibilityHidden(true)
+                Text("重命名文件夹")
+                    .font(.system(size: 20, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+            }
+
+            TextField("文件夹名称", text: $name)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .focused($nameIsFocused)
+                .onSubmit(save)
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(.black.opacity(0.26), in: field)
+                .overlay {
+                    field.strokeBorder(
+                        nameIsFocused ? Color.blue.opacity(0.85) : Color.white.opacity(0.14),
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
+                }
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("取消", action: onCancel)
+                    .buttonStyle(.bordered)
+                Button("保存", action: save)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmedName.isEmpty)
+            }
+            .controlSize(.large)
+        }
+        .padding(22)
+        .frame(width: 376)
+        .background {
+            if reduceTransparency {
+                card.fill(Color(white: 0.15))
+            } else {
+                card.fill(.regularMaterial)
+                    .overlay {
+                        card.fill(.linearGradient(
+                            colors: [.white.opacity(0.09), .black.opacity(0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                    }
+            }
+        }
+        .overlay { card.strokeBorder(.white.opacity(0.15)).allowsHitTesting(false) }
+        .shadow(color: .black.opacity(0.38), radius: 12, y: 6)
+        .padding(26)
+        .preferredColorScheme(.dark)
+        .task { nameIsFocused = true }
+    }
+
+    private func save() {
+        guard !trimmedName.isEmpty else { return }
+        onSave(trimmedName)
+    }
+}
+
 struct UninstallConfirmationView: View {
     @EnvironmentObject private var store: LauncherStore
     let request: UninstallRequest
@@ -752,26 +844,27 @@ struct UninstallConfirmationView: View {
 }
 
 struct LauncherBackdrop: View {
-    let reduceTransparency: Bool
-    let wallpaperURL: URL?
+    let systemWallpaperURL: () -> URL?
     let screenSize: CGSize
-    let blurRadius: CGFloat
+    @EnvironmentObject private var backgroundImage: LauncherBackgroundImage
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage("background-blur-radius") private var blurRadius = 34.0
 
     var body: some View {
         ZStack {
             // Keep a fully opaque base under every backdrop variant. In
             // particular, never sample the windows behind the launcher.
             Color.black
-            if reduceTransparency {
-                Color(nsColor: .windowBackgroundColor)
+            if let wallpaper = wallpaperImage {
+                Image(nsImage: wallpaper)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: screenSize.width, height: screenSize.height)
+                    .clipped()
             } else {
-                if let wallpaper = wallpaperImage {
-                    Image(nsImage: wallpaper)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Color(nsColor: .windowBackgroundColor)
-                }
+                Color(nsColor: .windowBackgroundColor)
+            }
+            if !reduceTransparency {
                 LinearGradient(
                     colors: [.black.opacity(0.12), .black.opacity(0.30)],
                     startPoint: .top,
@@ -791,9 +884,13 @@ struct LauncherBackdrop: View {
     /// The wallpaper is pre-blurred and cached (keyed by blur radius), so the
     /// backdrop never runs a live `.blur()` filter while panels are scaling.
     private var wallpaperImage: NSImage? {
-        guard let wallpaperURL else { return nil }
-        return LauncherWallpaperCache.shared.image(
-            for: wallpaperURL,
+        let cache = LauncherWallpaperCache.shared
+        if let custom = cache.image(for: backgroundImage.url, screenSize: screenSize, blurRadius: blurRadius) {
+            return custom
+        }
+        guard !reduceTransparency else { return nil }
+        return cache.image(
+            for: systemWallpaperURL(),
             screenSize: screenSize,
             blurRadius: blurRadius
         )
@@ -805,18 +902,11 @@ struct LauncherBackdrop: View {
 /// so the blurred wallpaper stays still and full-bleed while the grid and
 /// search field zoom in/out around the screen centre.
 struct LauncherWallpaperRoot: View {
-    let wallpaperURL: URL?
+    let systemWallpaperURL: () -> URL?
     let screenSize: CGSize
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage("background-blur-radius") private var backgroundBlurRadius = 34.0
 
     var body: some View {
-        LauncherBackdrop(
-            reduceTransparency: reduceTransparency,
-            wallpaperURL: wallpaperURL,
-            screenSize: screenSize,
-            blurRadius: backgroundBlurRadius
-        )
+        LauncherBackdrop(systemWallpaperURL: systemWallpaperURL, screenSize: screenSize)
         .frame(width: screenSize.width, height: screenSize.height)
         .preferredColorScheme(.dark)
     }
@@ -826,22 +916,15 @@ struct LauncherWallpaperRoot: View {
 /// that covers the system menu bar. Shifting the same full-size backdrop down
 /// aligns its top edge with the display before this view clips the remainder.
 struct LauncherMenuBarCoverView: View {
-    let wallpaperURL: URL?
+    let systemWallpaperURL: () -> URL?
     let screenSize: CGSize
     let coverHeight: CGFloat
 
     @EnvironmentObject private var controller: LauncherController
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage("background-blur-radius") private var backgroundBlurRadius = 34.0
 
     var body: some View {
         ZStack {
-            LauncherBackdrop(
-                reduceTransparency: reduceTransparency,
-                wallpaperURL: wallpaperURL,
-                screenSize: screenSize,
-                blurRadius: backgroundBlurRadius
-            )
+            LauncherBackdrop(systemWallpaperURL: systemWallpaperURL, screenSize: screenSize)
             .frame(width: screenSize.width, height: screenSize.height)
             .offset(y: max(0, screenSize.height - coverHeight) / 2)
 
@@ -998,7 +1081,6 @@ private struct SearchField: View {
 struct LauncherSearchFieldHost: View {
     @EnvironmentObject private var store: LauncherStore
     @EnvironmentObject private var controller: LauncherController
-    @Environment(\.openSettings) private var openSettings
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -1017,10 +1099,7 @@ struct LauncherSearchFieldHost: View {
                                 controller.launch(application)
                             }
                         },
-                        onSettings: {
-                            openSettings()
-                            controller.presentSettingsAboveLauncher()
-                        }
+                        onSettings: controller.showSettings
                     )
                     .frame(width: slot.width, height: slot.height)
                     .position(x: slot.midX, y: slot.midY)
@@ -1033,6 +1112,9 @@ struct LauncherSearchFieldHost: View {
         }
         .preferredColorScheme(.dark)
         .onAppear { focused = true }
+        .onChange(of: store.openFolderID) { _, id in
+            if id == nil, controller.isPresented { focused = true }
+        }
         .onChange(of: controller.isPresented) { _, presented in
             guard presented else { return }
             // `.onAppear` fires only when the view is first mounted, so a
@@ -1195,6 +1277,7 @@ private struct LauncherTile: View, Equatable {
                 }
             case .folder(let folder):
                 Button("打开文件夹") { store.openFolder(folder) }
+                Button("重命名…") { controller.presentFolderRenameDialog(id: folder.id) }
             }
         }
     }
@@ -1530,8 +1613,7 @@ private struct FolderOverlay: View {
     @EnvironmentObject private var controller: LauncherController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let folder: LauncherFolder
-    @State private var name: String = ""
-    @FocusState private var nameIsFocused: Bool
+    @FocusState private var titleIsFocused: Bool
     /// A spring-loaded folder is inserted while AppKit owns a dragging run loop.
     /// Waiting for `onAppear` to flip this from false can leave the root hidden
     /// and the overlay transparent until the pointer moves again. The parent
@@ -1562,18 +1644,32 @@ private struct FolderOverlay: View {
                     .onDrop(of: [UTType.fileURL, UTType.utf8PlainText], delegate: FolderBlankDropDelegate(store: store))
 
                 VStack(spacing: 30) {
-                    TextField("文件夹名称", text: $name)
-                        .textFieldStyle(.plain)
-                        .focused($nameIsFocused)
-                        .font(.system(size: min(26, max(19, proxy.size.width * 0.013)), weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .multilineTextAlignment(.center)
-                        // The field is empty during its first layout pass and
-                        // AppKit otherwise reports a height that is too short
-                        // once the folder name is assigned in onAppear.
-                        .frame(width: min(420, layout.panelWidth * 0.42), height: 42)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .onSubmit { store.renameFolder(id: folder.id, name: name) }
+                    Group {
+                        if controller.renamingFolderID == folder.id {
+                            TextField("文件夹名称", text: $controller.folderNameDraft)
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.center)
+                                .focused($titleIsFocused)
+                                .task(id: folder.id) {
+                                    titleIsFocused = controller.focusFolderTitleEditor(id: folder.id)
+                                }
+                                .onSubmit { controller.finishFolderRename() }
+                        } else {
+                            Button {
+                                controller.beginFolderRename(id: folder.id)
+                            } label: {
+                                Text(liveFolder.name)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击重命名文件夹")
+                        }
+                    }
+                    .font(.system(size: min(26, max(19, proxy.size.width * 0.013)), weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: min(420, layout.panelWidth * 0.42), height: 42)
 
                     ScrollViewReader { scroll in
                         ScrollView(.vertical, showsIndicators: false) {
@@ -1653,17 +1749,16 @@ private struct FolderOverlay: View {
             }
         }
         .onAppear {
-            name = folder.name
             withAnimation(reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.84)) {
                 appeared = true
                 store.folderOverlayIsDimmed = true
             }
         }
-        .onChange(of: nameIsFocused) { _, focused in
-            if store.openFolderID == folder.id { store.isEditingFolderName = focused }
+        .onChange(of: titleIsFocused) { _, focused in
+            if !focused, controller.renamingFolderID == folder.id { controller.finishFolderRename() }
         }
         .onDisappear {
-            store.renameFolder(id: folder.id, name: name)
+            if controller.renamingFolderID == folder.id { controller.finishFolderRename() }
             store.folderOverlayIsDimmed = false
             store.folderPanelRect = nil
             store.clearFolderApplicationRects(folderID: folder.id)
@@ -1671,7 +1766,7 @@ private struct FolderOverlay: View {
     }
 
     private func closeFolder() {
-        store.renameFolder(id: folder.id, name: name)
+        if controller.renamingFolderID == folder.id { controller.finishFolderRename() }
         withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.92)) {
             appeared = false
             store.folderOverlayIsDimmed = false

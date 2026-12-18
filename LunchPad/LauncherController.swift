@@ -29,8 +29,11 @@ final class LauncherController: ObservableObject {
     /// measured and published by `ContentView`. The standalone search window
     /// pins its capsule to this slot.
     @Published var searchBarSlot: CGRect = .zero
+    @Published private(set) var renamingFolderID: UUID?
+    @Published var folderNameDraft = ""
 
     let store = LauncherStore()
+    let backgroundImage = LauncherBackgroundImage()
 
     /// Display-link-driven progress engine for all open/close/gesture
     /// animation. Never publishes state, so gestures don't re-render SwiftUI.
@@ -41,6 +44,9 @@ final class LauncherController: ObservableObject {
     /// the grid). Kept separate so show/hide can make IT key instead of the main
     /// launcher panel.
     private var searchPanel: LauncherSearchPanel?
+    private weak var settingsWindow: NSWindow?
+    private var folderRenameDialog: LauncherDialogPanel?
+    private var folderRenameDimmingPanel: LauncherDimmingPanel?
     private var uninstallDimmingPanel: NSPanel?
     private var uninstallDialogPanel: NSPanel?
     private var globalSystemKeyMonitor: Any?
@@ -176,6 +182,7 @@ final class LauncherController: ObservableObject {
         Self.presentationFlag.set(false)
         isPresented = false
         isPinching = false
+        closeFolderRenameDialog()
         if let tap = systemEventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -259,6 +266,7 @@ final class LauncherController: ObservableObject {
         showIntent = false
         isPinching = false
         rawGestureGeneration = nil
+        closeFolderRenameDialog()
         guard isPresented else {
             animator.snap(to: 0)
             return
@@ -272,6 +280,8 @@ final class LauncherController: ObservableObject {
     }
 
     private func resetAndFinishHide() {
+        closeFolderRenameDialog()
+        finishFolderRename()
         store.cancelUninstall()
         closeUninstallPresentation()
         store.folderOverlayIsDimmed = false
@@ -678,6 +688,10 @@ final class LauncherController: ObservableObject {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        // Let Settings handle keyboard navigation, shortcuts and file panels.
+        if event.window is NSSavePanel || event.window?.styleMask.contains(.titled) == true {
+            return event
+        }
         // While the Dock-hover preview is up it owns the keyboard:
         // Esc dismisses it and everything else is consumed so shortcuts
         // (⌘Q, ⌘W…) can't reach the backgrounded app through our key panel.
@@ -696,6 +710,23 @@ final class LauncherController: ObservableObject {
                 hide(animated: false); return event
             }
         }
+        if let dialog = folderRenameDialog, event.window === dialog {
+            if event.keyCode == UInt16(kVK_Escape),
+               (dialog.firstResponder as? NSTextView)?.hasMarkedText() != true {
+                closeFolderRenameDialog()
+                return nil
+            }
+            return event
+        }
+        if renamingFolderID != nil, let mainPanel = panels.first, event.window === mainPanel {
+            // Escape first goes to the input method when it has marked text.
+            if event.keyCode == UInt16(kVK_Escape),
+               (mainPanel.firstResponder as? NSTextView)?.hasMarkedText() != true {
+                finishFolderRename(save: false)
+                return nil
+            }
+            return event
+        }
         if event.keyCode == UInt16(kVK_Escape) {
             if store.uninstallRequest != nil { store.cancelUninstall() }
             else if !store.searchText.isEmpty { store.searchText = "" }
@@ -705,7 +736,7 @@ final class LauncherController: ObservableObject {
         }
         if isPresented, let folderID = store.openFolderID {
             guard event.window is LauncherPanel, !event.modifierFlags.contains(.command),
-                  !store.isEditingFolderName, store.uninstallRequest == nil,
+                  store.uninstallRequest == nil,
                   store.aliasRequest == nil, store.errorMessage == nil, !store.reorderToCustomPrompt,
                   let folder = store.folder(id: folderID), let frame = presentedWindowFrame
             else { return event }
@@ -1060,16 +1091,20 @@ final class LauncherController: ObservableObject {
 
     private func preWarmWallpaperCache() {
         let blurRadius = UserDefaults.standard.double(forKey: "background-blur-radius")
+        let requests = NSScreen.screens.map { screen in
+            (backgroundImage.url ?? NSWorkspace.shared.desktopImageURL(for: screen), screen.frame.size)
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            for screen in NSScreen.screens {
-                let url = NSWorkspace.shared.desktopImageURL(for: screen)
-                _ = LauncherWallpaperCache.shared.image(for: url, screenSize: screen.frame.size, blurRadius: blurRadius)
+            for (url, size) in requests {
+                _ = LauncherWallpaperCache.shared.image(for: url, screenSize: size, blurRadius: blurRadius)
             }
         }
     }
 
     private func rebuildPanels() {
         diagnosticRecord("panel", "rebuild-start existing=\(panels.count) mode=\(displayMode) screens=\(NSScreen.screens.count)")
+        closeFolderRenameDialog()
+        finishFolderRename()
         panels.forEach { $0.close() }
         searchPanel = nil
         searchBarSlot = .zero
@@ -1108,7 +1143,7 @@ final class LauncherController: ObservableObject {
         // short menu bar. Give those displays a baseline drop similar to what
         // the notch provides, so the search box sits at a consistent height.
         let topObstruction = max(menuBarH, safe.top > 0 ? safe.top : 34)
-        let wallpaperURL = NSWorkspace.shared.desktopImageURL(for: screen)
+        let systemWallpaperURL = { NSWorkspace.shared.desktopImageURL(for: screen) }
         let screenCenter = CGPoint(x: screen.frame.midX, y: screen.frame.midY)
         presentationScreenCenter = screenCenter
         // One full-screen window. It spans the whole display including the
@@ -1142,8 +1177,9 @@ final class LauncherController: ObservableObject {
         contentHostingView.layer?.opacity = 1
 
         let wallpaperRoot = LauncherWallpaperRoot(
-            wallpaperURL: wallpaperURL,
+            systemWallpaperURL: systemWallpaperURL,
             screenSize: fullFrame.size)
+            .environmentObject(backgroundImage)
             .frame(width: fullFrame.width, height: fullFrame.height)
         let wallpaperHostingView = NSHostingView(rootView: wallpaperRoot)
         wallpaperHostingView.frame = NSRect(origin: .zero, size: fullFrame.size)
@@ -1177,11 +1213,12 @@ final class LauncherController: ObservableObject {
                 height: menuCoverHeight
             )
             let coverRoot = LauncherMenuBarCoverView(
-                wallpaperURL: wallpaperURL,
+                systemWallpaperURL: systemWallpaperURL,
                 screenSize: fullFrame.size,
                 coverHeight: fullFrame.height
             )
             .environmentObject(self)
+            .environmentObject(backgroundImage)
             .frame(width: fullFrame.width, height: fullFrame.height)
             let coverHostingView = NSHostingView(rootView: coverRoot)
             coverHostingView.frame = NSRect(origin: .zero, size: fullFrame.size)
@@ -1283,6 +1320,11 @@ final class LauncherController: ObservableObject {
 
     // MARK: - Settings helpers
 
+    var backgroundPreviewURL: URL? {
+        guard let screen = presentationScreen() else { return nil }
+        return NSWorkspace.shared.desktopImageURL(for: screen)
+    }
+
     func refreshAccessibilityPermission() {
         let was = accessibilityPermissionGranted
         accessibilityPermissionGranted = AXIsProcessTrusted()
@@ -1303,33 +1345,116 @@ final class LauncherController: ObservableObject {
         registerLauncherHotKey(keyCode: UInt32(keyCode), modifiers: modifiers, label: label)
     }
 
-    func presentSettingsAboveLauncher() {
-        let promote = { () -> Bool in
-            // 优先找已可见的非 Launcher 窗口
-            if let w = NSApp.windows.first(where: { $0.isVisible && !($0 is LauncherPanel) && $0.styleMask.contains(.titled) }) {
-                w.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
-                w.hidesOnDeactivate = true
-                NSApp.activate(ignoringOtherApps: true)
-                w.orderFront(nil); w.makeKeyAndOrderFront(nil)
-                return true
-            }
-            // 兜底：找标题含 "Settings"/"设置" 的窗口（可能尚未可见）
-            if let w = NSApp.windows.first(where: {
-                !$0.isVisible && !($0 is LauncherPanel) && $0.styleMask.contains(.titled)
-                    && ($0.title.localizedCaseInsensitiveContains("settings")
-                        || $0.title.localizedCaseInsensitiveContains("设置")
-                        || $0.title.contains("LunchPad"))
-            }) {
-                w.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
-                w.hidesOnDeactivate = true
-                NSApp.activate(ignoringOtherApps: true)
-                w.orderFront(nil); w.makeKeyAndOrderFront(nil)
-                return true
-            }
-            return false
+    func showSettings() {
+        // A menu can restore focus to its source panel when tracking ends.
+        // Hand focus to Settings after AppKit returns to the normal run loop.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated { self?.openSettingsWindow() }
         }
-        DispatchQueue.main.async {
-            if !promote() { DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { _ = promote() } }
+    }
+
+    private func openSettingsWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let settingsWindow, settingsWindow.isVisible || settingsWindow.isMiniaturized {
+            bringSettingsToFront(settingsWindow)
+            return
+        }
+
+        // Both launcher menus are hosted by AppKit, outside the Settings
+        // scene. Invoke SwiftUI's native Command-comma item with its sender.
+        guard let appMenu = NSApp.mainMenu?.items.first?.submenu,
+              let item = appMenu.items.first(where: { $0.keyEquivalent == "," }),
+              let action = item.action,
+              NSApp.sendAction(action, to: item.target, from: item) else {
+            diagnosticRecord("settings", "open-command-unavailable")
+            if let settingsWindow { bringSettingsToFront(settingsWindow) }
+            return
+        }
+        if let settingsWindow { bringSettingsToFront(settingsWindow) }
+    }
+
+    func registerSettingsWindow(_ window: NSWindow) {
+        settingsWindow = window
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.hidesOnDeactivate = true
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+        // A new scene attaches its content before AppKit finishes ordering it.
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, self.settingsWindow === window, window.isVisible else { return }
+            self.bringSettingsToFront(window)
+        }
+    }
+
+    private func bringSettingsToFront(_ window: NSWindow) {
+        NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func presentFolderRenameDialog(id: UUID) {
+        guard isPresented, showIntent, folderRenameDialog == nil,
+              let folder = store.folder(id: id),
+              let screen = panels.first?.screen ?? presentationScreen() else { return }
+        finishFolderRename()
+
+        let view = FolderRenameDialog(name: folder.name, onCancel: { [weak self] in
+            self?.closeFolderRenameDialog()
+        }, onSave: { [weak self] name in
+            guard let self, self.folderRenameDialog != nil else { return }
+            self.store.renameFolder(id: id, name: name)
+            self.closeFolderRenameDialog()
+        })
+        let hostingView = NSHostingView(rootView: view)
+        let size = hostingView.fittingSize
+        let frame = NSRect(x: screen.frame.midX - size.width / 2,
+                           y: screen.frame.midY - size.height / 2,
+                           width: size.width, height: size.height)
+        let dialog = LauncherDialogPanel(contentRect: frame)
+        dialog.title = "重命名文件夹"
+        dialog.contentView = hostingView
+
+        let dimmingPanel = LauncherDimmingPanel(contentRect: screen.frame)
+        dimmingPanel.contentView = NSHostingView(rootView: Color.black.opacity(0.32).ignoresSafeArea())
+        folderRenameDialog = dialog
+        folderRenameDimmingPanel = dimmingPanel
+        dimmingPanel.orderFront(nil)
+        dialog.makeKeyAndOrderFront(nil)
+    }
+
+    private func closeFolderRenameDialog() {
+        guard let dialog = folderRenameDialog else { return }
+        let restoreSearchFocus = dialog.isKeyWindow && isPresented && showIntent
+        folderRenameDialog = nil
+        dialog.close()
+        folderRenameDimmingPanel?.close()
+        folderRenameDimmingPanel = nil
+        if restoreSearchFocus { makeSearchPanelKey() }
+    }
+
+    func beginFolderRename(id: UUID) {
+        guard isPresented, renamingFolderID != id,
+              let folder = store.folder(id: id) else { return }
+        finishFolderRename()
+        if store.openFolderID != id { store.openFolder(folder) }
+        folderNameDraft = folder.name
+        renamingFolderID = id
+    }
+
+    func focusFolderTitleEditor(id: UUID) -> Bool {
+        guard isPresented, store.openFolderID == id, renamingFolderID == id,
+              let mainPanel = panels.first else { return false }
+        mainPanel.acceptsKey = true
+        mainPanel.makeKey()
+        return true
+    }
+
+    func finishFolderRename(save: Bool = true) {
+        guard let id = renamingFolderID else { return }
+        renamingFolderID = nil
+        if save { store.renameFolder(id: id, name: folderNameDraft) }
+        if let mainPanel = panels.first {
+            mainPanel.acceptsKey = false
+            if mainPanel.isKeyWindow, showIntent { makeSearchPanelKey() }
         }
     }
 
@@ -1341,12 +1466,12 @@ final class LauncherController: ObservableObject {
     private func presentUninstallDialog(_ request: UninstallRequest) {
         closeUninstallPresentation()
         guard let screen = panels.first?.screen ?? presentationScreen() else { return }
-        let dp = UninstallDimmingPanel(contentRect: screen.frame)
+        let dp = LauncherDimmingPanel(contentRect: screen.frame)
         dp.contentView = NSHostingView(rootView: Color.black.opacity(0.32).ignoresSafeArea())
         dp.setFrame(screen.frame, display: false)
         let sz = NSSize(width: 700, height: 520)
         let fr = NSRect(x: screen.frame.midX - 350, y: screen.frame.midY - 260, width: 700, height: 520)
-        let rp = UninstallDialogPanel(contentRect: fr)
+        let rp = LauncherDialogPanel(contentRect: fr)
         let rv = UninstallConfirmationView(request: request).environmentObject(store).frame(width: 700, height: 520)
         let rhv = NSHostingView(rootView: rv)
         rhv.frame = NSRect(origin: .zero, size: sz); rhv.autoresizingMask = [.width, .height]
@@ -1421,7 +1546,7 @@ final class LauncherController: ObservableObject {
 
     private func applyDockIconPreference() {
         let visible = UserDefaults.standard.object(forKey: "show-dock-icon") as? Bool ?? true
-        let wins = NSApp.windows.filter { $0.isVisible && !($0 is LauncherPanel) }
+        let wins = NSApp.windows.filter { $0.isVisible && $0.canBecomeKey && !($0 is LauncherPanel) }
         let keyWin = wins.first(where: \.isKeyWindow)
         NSApp.setActivationPolicy(visible ? .regular : .accessory)
         DispatchQueue.main.async {
@@ -1615,11 +1740,8 @@ private class LauncherPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         animationBehavior = .none; acceptsMouseMovedEvents = true
     }
-    /// Whether the window can become key. The MAIN launcher panel is kept
-    /// non-keyable so that clicking it (blank to dismiss, or a tile to launch)
-    /// delivers its first click directly instead of first "stealing" key from
-    /// the search window and swallowing the click; the search capsule window
-    /// stays keyable so typing goes into the field.
+    /// The search window has keyboard focus during normal launcher use.
+    /// The main window can take focus while editing a folder title.
     var acceptsKey = true
     override var canBecomeKey: Bool { acceptsKey }
     override var canBecomeMain: Bool { acceptsKey }
@@ -1754,7 +1876,7 @@ private final class SearchPassthroughView: NSView {
     }
 }
 
-private final class UninstallDimmingPanel: NSPanel {
+private final class LauncherDimmingPanel: NSPanel {
     init(contentRect: NSRect) {
         super.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
@@ -1766,7 +1888,7 @@ private final class UninstallDimmingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-private final class UninstallDialogPanel: NSPanel {
+private final class LauncherDialogPanel: NSPanel {
     init(contentRect: NSRect) {
         super.init(contentRect: contentRect, styleMask: [.borderless], backing: .buffered, defer: false)
         level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
