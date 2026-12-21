@@ -27,6 +27,8 @@
 - Magic Mouse/触控板精确滚动以一个手势周期为单位锁定，每次最多翻一页并忽略惯性阶段
 - 可分别控制 Dock 图标与菜单栏图标显隐，并使用系统登录项服务设置开机启动
 - Dock 图标、菜单栏图标和 F4 都可以重复开关 LunchPad
+- 在菜单栏选择「锁定键盘」后，LunchPad 会拦截普通按键、组合键和可拦截的媒体键，并维持锁定前的 Caps Lock 状态。用鼠标或触控板点击菜单栏的锁图标，选择「解锁键盘」即可恢复。此功能需要辅助功能权限，屏幕休眠、切换用户或退出 LunchPad 时会自动解除。电源键、Touch ID 和系统保留操作仍由 macOS 管理。
+- 选择「锁定键盘和触控板（60 秒）」会冻结光标，并暂停触控板及外接鼠标的点击、拖动、滚动和手势。屏幕中央的锁形图标显示自动解锁倒计时。长按 Esc 时，锁内显示剩余长按时间，外侧显示绿色进度环，按满两秒即可解锁。
 - 鼠标停留在 Dock 中正在运行的应用图标上，在图标旁以 DockDoor 同款方式弹出该应用的窗口预览浮层：毛玻璃卡片、应用名头部、方向键/Return 键盘导航、移开鼠标自动淡出
 - Reduce Motion 与 Reduce Transparency 无障碍降级
 
@@ -53,13 +55,17 @@ git push github v1.0.1
 
 构建使用运行器自带的 Xcode，启动时检查 SDK 至少为 macOS 26.5，不降低项目部署目标。运行器配置参考 [GitHub 官方 macOS 镜像说明](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md)。PR 和构建任务只有仓库读取权限，仅标签发布任务获得 `contents: write`。
 
-当前是**无开发者证书构建**：仅在打包副本上进行 ad-hoc 签名，未做 Developer ID 签名、公证或 stapling。Gatekeeper 可能拦截，权限授权及登录项仍需实机确认，详见 [安装说明](docs/UNSIGNED-BUILD.md)。未来接入证书时，使用 GitHub Secrets 保存证书和公证凭据，不应提交到仓库。
+GitHub 自动构建显式使用 ad-hoc 临时签名，更新时可能需要重新授予辅助功能和屏幕录制权限。面向公众发布时，应使用固定团队的 Developer ID Application 签名并完成公证。详见 [安装说明](docs/UNSIGNED-BUILD.md)。
 
 本地打包已编译的通用应用：
 
 ```bash
 bash scripts/package-dmg.sh /path/to/LunchPad.app /path/to/output
 ```
+
+本地打包默认保留已有的证书签名。对未签名或临时签名的应用，脚本会使用钥匙串中的 Apple Development 身份。请沿用同一个身份和应用标识符。首次切换签名时可能需要重新授权。
+
+如果有多张证书，用 `security find-identity -v -p codesigning` 查看身份，将选定证书的 SHA-1 指纹传给环境变量 `LUNCHPAD_SIGNING_IDENTITY`。签名失败会终止打包。无证书时可显式设置 `LUNCHPAD_SIGNING_IDENTITY=-` 生成临时签名包。
 
 打包脚本不会覆盖已有产物，也不会改动输入的应用；源码归档来自当前 Git `HEAD`，因此本地正式打包前应先提交代码，并用同一提交构建应用。
 

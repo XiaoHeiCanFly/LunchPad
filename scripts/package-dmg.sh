@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a self-contained, certificate-free distribution from a compiled app.
+# Package a compiled app without replacing its signing identity on each update.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -36,12 +36,21 @@ staging_path="$(mktemp -d "${TMPDIR:-/tmp}/LunchPad-dmg.XXXXXX")"
 ditto "$app_path" "$staging_path/LunchPad.app"
 ln -s /Applications "$staging_path/Applications"
 cp "$repo_path/LICENSE" "$repo_path/NOTICE.md" "$staging_path/"
+staged_app="$staging_path/LunchPad.app"
+identity="${LUNCHPAD_SIGNING_IDENTITY:-}"
+signature="$(codesign -dvv "$staged_app" 2>&1 || true)"
+if [[ -z "$identity" && "$signature" == *"Authority="* ]]; then
+  echo "Keeping the app's existing certificate signature."
+elif [[ "$identity" == "-" ]]; then
+  echo "Ad-hoc build: privacy permissions may need to be granted again after updates." >&2
+  codesign --force --sign - --timestamp=none "$staged_app"
+else
+  # Fail if the local identity is missing or ambiguous. Falling back to ad-hoc
+  # silently would bind the next privacy grant to this build's code hash.
+  codesign --force --sign "${identity:-Apple Development:}" --options runtime "$staged_app"
+fi
+codesign --verify --all-architectures --strict --verbose=2 "$staged_app"
 cp "$repo_path/docs/UNSIGNED-BUILD.md" "$staging_path/安装说明.md"
-
-# ARM binaries need a valid code signature. Ad-hoc signing requires no secret
-# and does NOT provide Developer ID trust or Apple notarization.
-codesign --force --sign - --timestamp=none "$staging_path/LunchPad.app"
-codesign --verify --strict --verbose=2 "$staging_path/LunchPad.app"
 
 git -C "$repo_path" archive --format=tar.gz --prefix="LunchPad-${version}/" \
   --output="$output_path/$artifact_name-source.tar.gz" HEAD

@@ -17,6 +17,12 @@ final class LauncherController: ObservableObject {
     static let shared = LauncherController()
 
     @Published private(set) var isPresented = false
+    @Published private(set) var inputLockMode: InputLockMode = .unlocked
+    var isKeyboardLocked: Bool { inputLockMode != .unlocked }
+    private var capsLockGuard: CapsLockGuard?
+    private var inputLockCursor: InputLockCursor?
+    private var inputLockTimer: Timer?
+    private let inputLockHUD = InputLockHUD()
     @Published private(set) var accessibilityPermissionGranted = false
     @Published private(set) var loginItemEnabled = false
     /// Raw ServiceManagement status so the settings view can branch on
@@ -123,7 +129,9 @@ final class LauncherController: ObservableObject {
 
     func start(silently: Bool = false) {
         LauncherDiagnostics.shared.startSession(silently: silently)
-        diagnosticRecord("lifecycle", "controller-start accessibility=\(AXIsProcessTrusted()) screens=\(NSScreen.screens.count)")
+        accessibilityPermissionGranted = AXIsProcessTrusted()
+        diagnosticRecord("lifecycle", "controller-start accessibility=\(accessibilityPermissionGranted) screens=\(NSScreen.screens.count)")
+        if !accessibilityPermissionGranted { watchForAccessibilityGrant(interval: 5) }
         applyDockIconPreference()
         installHotKey()
         installEventMonitors()
@@ -133,7 +141,14 @@ final class LauncherController: ObservableObject {
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main
         ) { _ in
-            Task { @MainActor in LauncherController.shared.rebuildPanels() }
+            Task { @MainActor in
+                let controller = LauncherController.shared
+                if controller.inputLockMode == .keyboardAndTrackpad {
+                    controller.unlockKeyboard(showConfirmation: false)
+                }
+                controller.rebuildPanels()
+                controller.inputLockHUD.updatePosition()
+            }
         }
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
@@ -174,6 +189,9 @@ final class LauncherController: ObservableObject {
     }
 
     func terminateImmediately() {
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
+        unlockKeyboard(showConfirmation: false)
         diagnosticRecord("lifecycle", "controller-terminate presented=\(isPresented) panels=\(panels.count)")
         store.stopObservingApplicationChanges()
         store.stopObservingAppStoreDownloads()
@@ -233,7 +251,7 @@ final class LauncherController: ObservableObject {
         showIntent = true
         setPresented(true)
         setSpaceSwitchingHotKeysEnabled(true)
-        store.optionIsPressed = NSEvent.modifierFlags.contains(.option)
+        store.optionIsPressed = !isKeyboardLocked && NSEvent.modifierFlags.contains(.option)
         NSApp.activate(ignoringOtherApps: true)
         if animated && animator.visualProgress < 0.99 {
             // Apply the current (scaled-down) state before ordering front so
@@ -535,7 +553,7 @@ final class LauncherController: ObservableObject {
         }
         setPresented(true)
         setSpaceSwitchingHotKeysEnabled(true)
-        store.optionIsPressed = NSEvent.modifierFlags.contains(.option)
+        store.optionIsPressed = !isKeyboardLocked && NSEvent.modifierFlags.contains(.option)
         NSApp.activate(ignoringOtherApps: true)
         applyVisualChange(animator.visualProgress)
         for panel in panels { panel.orderFront(nil) }
@@ -551,7 +569,8 @@ final class LauncherController: ObservableObject {
     func rawTrackpadGestureBegan(generation: UInt64) {
         // Queued wakeups can outlive their contact if the main thread was
         // busy. Never bind an old begin to a newer sequence's radius.
-        guard let initial = TrackpadContactState.shared.snapshot(),
+        guard inputLockMode != .keyboardAndTrackpad,
+              let initial = TrackpadContactState.shared.snapshot(),
               initial.generation == generation,
               rawGestureGeneration != generation else { return }
         if animator.isTracking { animator.endTracking() }
@@ -655,10 +674,12 @@ final class LauncherController: ObservableObject {
                 self.handleMagnify(event)
                 return nil
             case .flagsChanged:
-                self.store.optionIsPressed = event.modifierFlags.contains(.option)
+                self.store.optionIsPressed = !self.isKeyboardLocked && event.modifierFlags.contains(.option)
             case .keyDown:
+                if self.isKeyboardLocked { return nil }
                 return self.handleKeyDown(event)
             case .systemDefined:
+                if self.isKeyboardLocked && InputLockFilter.isMediaKey(Int64(event.subtype.rawValue)) { return nil }
                 if DockPreviewPanel.shared.isVisible {
                     if self.isMissionControlKeyDown(event) { DockPreviewPanel.shared.hideWindow(); return event }
                 }
@@ -791,37 +812,99 @@ final class LauncherController: ObservableObject {
         globalSystemKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .systemDefined) { event in
             Task { @MainActor in
                 let c = LauncherController.shared
-                if c.isLaunchPanelKeyDown(event) { c.toggle() }
+                if !c.isKeyboardLocked && c.isLaunchPanelKeyDown(event) { c.toggle() }
             }
         }
         globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { event in
             Task { @MainActor in
-                LauncherController.shared.store.optionIsPressed = event.modifierFlags.contains(.option)
+                let c = LauncherController.shared
+                c.store.optionIsPressed = !c.isKeyboardLocked && event.modifierFlags.contains(.option)
             }
         }
+    }
+
+    // MARK: - Temporary keyboard lock
+
+    func lockKeyboard(includingTrackpad: Bool = false) {
+        guard !isKeyboardLocked else { return }
+        refreshAccessibilityPermission()
+        guard accessibilityPermissionGranted else {
+            requestAccessibilityPermission()
+            return
+        }
+        installSystemEventTap()
+        guard let tap = systemEventTap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) else {
+            let alert = NSAlert()
+            alert.messageText = "暂时无法锁定键盘"
+            alert.informativeText = "LunchPad 未能启用键盘事件拦截。请确认已授予辅助功能权限，然后重新打开 LunchPad 再试。"
+            alert.runModal()
+            return
+        }
+        if includingTrackpad {
+            guard let cursor = InputLockCursor(duration: InputLockMode.duration) else {
+                let alert = NSAlert()
+                alert.messageText = "暂时无法锁定触控板"
+                alert.informativeText = "LunchPad 无法读取当前光标位置。请重试，也可以在菜单中单独锁定键盘。"
+                alert.runModal()
+                return
+            }
+            inputLockCursor = cursor
+            diagnosticRecord("input-lock", "cursor-disconnect result=\(cursor.disconnectResult.rawValue)")
+        }
+        let mode: InputLockMode = includingTrackpad ? .keyboardAndTrackpad : .keyboard
+        capsLockGuard = CapsLockGuard()
+        store.optionIsPressed = false
+        InputLockFilter.shared.setMode(mode, cursorAnchor: inputLockCursor?.anchor)
+        inputLockMode = mode
+        if includingTrackpad {
+            inputLockHUD.show()
+            TrackpadContactState.shared.cancelContact()
+            cancelTrackpadGesture()
+            DockPreviewPanel.shared.hideWindow()
+        }
+        diagnosticRecord("input-lock", "start mode=\(mode.rawValue) capsGuard=\(capsLockGuard != nil)")
+        // Some keyboards change the HID state without a matching flagsChanged.
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.capsLockGuard?.restore()
+                if InputLockFilter.shared.progress?.shouldUnlock == true {
+                    self.unlockKeyboard()
+                }
+            }
+        }
+        inputLockTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func unlockKeyboard(showConfirmation: Bool = true) {
+        if !showConfirmation { inputLockHUD.dismiss(showConfirmation: false) }
+        guard isKeyboardLocked else { return }
+        inputLockTimer?.invalidate()
+        inputLockTimer = nil
+        capsLockGuard?.restore()
+        capsLockGuard = nil
+        InputLockFilter.shared.setMode(.unlocked)
+        inputLockCursor?.restore()
+        inputLockCursor = nil
+        inputLockMode = .unlocked
+        if showConfirmation { inputLockHUD.dismiss(showConfirmation: true) }
+        diagnosticRecord("input-lock", "end")
     }
 
     // MARK: - CGEvent Tap (system gesture blocking)
 
     private func installSystemEventTap() {
         guard AXIsProcessTrusted(), systemEventTap == nil else { return }
-        // scrollWheel is deliberately NOT in the mask: when presented, the
-        // launcher is key and full-screen, so scroll events are delivered to
-        // it and handled by the local event monitor. Blocking them here would
-        // only add work to this callback.
-        let eventMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-            | CGEventMask(1 << CGEventType.mouseMoved.rawValue)
-            | CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
-            | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
-            | CGEventMask(1 << CGEventType.rightMouseDragged.rawValue)
-            | CGEventMask(1 << CGEventType.otherMouseDragged.rawValue)
-            | CGEventMask(1 << 14) // NX_SYSDEFINED
-            | CGEventMask(1 << 18) // rotate
-            | CGEventMask(1 << 19) // beginGesture
-            | CGEventMask(1 << 20) // endGesture
-            | CGEventMask(1 << 29) // gesture
-            | CGEventMask(1 << 30) // magnify
-            | CGEventMask(1 << 31) // swipe
+        let inputEvents: [CGEventType] = [
+            .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged
+        ]
+        // NX_SYSDEFINED and trackpad gestures, including pressure and smart zoom.
+        let eventTypes = inputEvents.map(\.rawValue) + [14, 18, 19, 20, 29, 30, 31, 32, 33, 34, 37, 38]
+        let eventMask = eventTypes.reduce(CGEventMask(0)) { $0 | (1 << $1) }
         let pointer = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap,
@@ -837,10 +920,23 @@ final class LauncherController: ObservableObject {
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
+                            c.unlockKeyboard()
                             if let t = c.systemEventTap { CGEvent.tapEnable(tap: t, enable: true) }
                         }
                     }
                     return Unmanaged.passUnretained(event)
+                }
+                switch InputLockFilter.shared.action(for: type, event: event) {
+                case .pinCursor(let anchor):
+                    _ = CGWarpMouseCursorPosition(anchor)
+                    return nil
+                case .block:
+                    if type == .flagsChanged, event.getIntegerValueField(.keyboardEventKeycode) == kVK_CapsLock {
+                        DispatchQueue.main.async { c.capsLockGuard?.restore() }
+                    }
+                    return nil
+                case .pass:
+                    break
                 }
                 // System gesture events (rotate/begin/end/gesture/magnify/swipe).
                 // A candidate doesn't own events. Suppress them once a contact
@@ -1043,7 +1139,7 @@ final class LauncherController: ObservableObject {
     }
 
     private func triggerConfiguredShortcut() {
-        guard Date().timeIntervalSince(lastShortcutTrigger) > 0.28 else { return }
+        guard !isKeyboardLocked, Date().timeIntervalSince(lastShortcutTrigger) > 0.28 else { return }
         lastShortcutTrigger = Date(); toggle()
     }
 
@@ -1318,12 +1414,22 @@ final class LauncherController: ObservableObject {
     }
 
     func refreshAccessibilityPermission() {
-        let was = accessibilityPermissionGranted
-        accessibilityPermissionGranted = AXIsProcessTrusted()
-        if accessibilityPermissionGranted && !was {
-            installGlobalEventMonitors(); installSystemEventTap(); installRawTrackpadMonitorIfAllowed()
-            DockHoverObserver.shared.start()
+        let granted = AXIsProcessTrusted()
+        guard granted != accessibilityPermissionGranted else { return }
+        accessibilityPermissionGranted = granted
+        diagnosticRecord("permissions", "accessibility=\(granted)")
+        guard granted else {
+            unlockKeyboard()
+            watchForAccessibilityGrant(interval: 5)
+            return
         }
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
+        installGlobalEventMonitors()
+        installSystemEventTap()
+        installRawTrackpadMonitorIfAllowed()
+        DockHoverObserver.shared.stop()
+        DockHoverObserver.shared.start()
     }
 
     func setDockIconVisible(_ visible: Bool) {
@@ -1526,14 +1632,18 @@ final class LauncherController: ObservableObject {
 
     func requestAccessibilityPermission() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        accessibilityPermissionGranted = AXIsProcessTrustedWithOptions(opts)
+        // Let refresh handle the transition even if the prompt returns true immediately.
+        _ = AXIsProcessTrustedWithOptions(opts)
+        refreshAccessibilityPermission()
+        if !accessibilityPermissionGranted { watchForAccessibilityGrant(interval: 1) }
+    }
+
+    private func watchForAccessibilityGrant(interval: TimeInterval) {
         permissionPollTimer?.invalidate()
-        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-            Task { @MainActor in
-                let c = LauncherController.shared; c.refreshAccessibilityPermission()
-                if c.accessibilityPermissionGranted { c.permissionPollTimer?.invalidate(); c.permissionPollTimer = nil }
-            }
+        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
+            MainActor.assumeIsolated { LauncherController.shared.refreshAccessibilityPermission() }
         }
+        permissionPollTimer?.tolerance = interval * 0.2
     }
 
     private func applyDockIconPreference() {

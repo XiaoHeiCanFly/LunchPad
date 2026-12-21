@@ -379,6 +379,7 @@ nonisolated private func lunchPadTrackpadContactCallback(
     _ frame: Int32
 ) {
     let now = ProcessInfo.processInfo.systemUptime
+    if InputLockFilter.shared.blocksTrackpadTouches(at: now) { return }
     let gate = TrackpadSystemGestureGate.shared
     let desktopGate = DesktopYieldGate.shared
     let presented = LauncherController.isPresentedOnScreen

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -21,6 +22,7 @@ struct LunchPadApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var defaultsObserver: NSObjectProtocol?
+    private var keyboardLockObserver: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // macOS 26 (Tahoe) 会自动给菜单项加上图标（如状态栏菜单里
@@ -30,14 +32,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let icon = NSImage(named: "LaunchpadIcon") {
             NSApp.applicationIconImage = resizedDockIcon(from: icon)
         }
-        configureStatusItem()
+        keyboardLockObserver = LauncherController.shared.$inputLockMode.sink { [weak self] mode in
+            self?.configureStatusItem(mode: mode)
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(self, selector: #selector(unlockForSessionChange(_:)), name: name, object: nil)
+        }
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: UserDefaults.standard,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
-                (NSApp.delegate as? AppDelegate)?.configureStatusItem()
+                self?.configureStatusItem(mode: LauncherController.shared.inputLockMode)
             }
         }
         // Always launch silently. The launcher appears on demand (hotkey,
@@ -60,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        keyboardLockObserver?.cancel()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let defaultsObserver {
             NotificationCenter.default.removeObserver(defaultsObserver)
         }
@@ -79,37 +90,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return resized
     }
 
-    private func configureStatusItem() {
+    private func configureStatusItem(mode: InputLockMode) {
+        let locked = mode != .unlocked
         let shouldShow = UserDefaults.standard.object(forKey: "show-menu-bar-icon") as? Bool ?? true
-        guard shouldShow else {
+        // Keep a mouse-accessible way out even if the preference changes.
+        guard shouldShow || locked else {
             if let statusItem {
                 NSStatusBar.system.removeStatusItem(statusItem)
                 self.statusItem = nil
             }
             return
         }
-        guard statusItem == nil else { return }
-
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let image = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "LunchPad") {
-            image.isTemplate = true
-            item.button?.image = image
+        if statusItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            let menu = NSMenu()
+            menu.delegate = self
+            item.menu = menu
+            statusItem = item
         }
-        item.button?.toolTip = "LunchPad"
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
-        statusItem = item
+        let title = mode == .keyboard ? "LunchPad · 键盘已锁定，点击菜单解锁" : "LunchPad"
+        guard let button = statusItem?.button, button.toolTip != title else { return }
+        let symbol = mode == .keyboard ? "lock.fill" : "square.grid.3x3.fill"
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            image.isTemplate = true
+            button.image = image
+        }
+        button.toolTip = title
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        let mode = LauncherController.shared.inputLockMode
+        if mode != .unlocked {
+            let title = mode == .keyboard ? "解锁键盘" : "解锁键盘和触控板"
+            addMenuItem(title, action: #selector(unlockKeyboard(_:)), to: menu)
+            menu.addItem(.separator())
+        }
         addMenuItem(
             LauncherController.shared.isPresented ? "关闭 LunchPad" : "打开 LunchPad",
             action: #selector(toggleLauncher),
             to: menu
         )
         addMenuItem("重新扫描应用", action: #selector(rescanApplications), to: menu)
+        if mode == .unlocked {
+            addMenuItem("锁定键盘", action: #selector(lockKeyboard), to: menu)
+            addMenuItem("锁定键盘和触控板（\(Int(InputLockMode.duration)) 秒）", action: #selector(lockKeyboardAndTrackpad), to: menu)
+        }
         menu.addItem(.separator())
         addMenuItem("设置…", action: #selector(showPreferences), to: menu)
         addMenuItem("退出 LunchPad", action: #selector(terminateApplication), to: menu)
@@ -127,6 +153,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func rescanApplications() {
         LauncherController.shared.store.scanApplications()
+    }
+
+    @objc private func lockKeyboard() {
+        LauncherController.shared.lockKeyboard()
+    }
+
+    @objc private func lockKeyboardAndTrackpad() {
+        LauncherController.shared.lockKeyboard(includingTrackpad: true)
+    }
+
+    @objc private func unlockKeyboard(_ sender: Any) {
+        LauncherController.shared.unlockKeyboard()
+    }
+
+    @objc private func unlockForSessionChange(_ notification: Notification) {
+        LauncherController.shared.unlockKeyboard(showConfirmation: false)
     }
 
     // Selector 故意不叫 openSettings:/showSettingsWindow: —— macOS 26 会按
@@ -391,6 +433,7 @@ private struct DockPreviewSettings: View {
     @AppStorage("show-current-monitor-only") private var showCurrentMonitorOnly = false
     @AppStorage("ignore-single-window-apps") private var ignoreSingleWindowApps = false
     @State private var screenRecordingGranted = CGPreflightScreenCaptureAccess()
+    @State private var checkingScreenRecording = false
 
     var body: some View {
         Form {
@@ -403,7 +446,10 @@ private struct DockPreviewSettings: View {
                 }
                 if dockHoverExpose && !screenRecordingGranted {
                     LabeledContent("显示窗口内容") {
-                        Button("允许屏幕录制…") { requestScreenRecordingPermission() }
+                        Button("允许屏幕录制…") {
+                            _ = CGRequestScreenCaptureAccess()
+                            checkingScreenRecording = true
+                        }
                     }
                 }
             }
@@ -435,14 +481,14 @@ private struct DockPreviewSettings: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { screenRecordingGranted = CGPreflightScreenCaptureAccess() }
         }
-    }
-
-    private func requestScreenRecordingPermission() {
-        guard CGRequestScreenCaptureAccess() else { return }
-        Task { @MainActor in
-            for _ in 0..<20 where !screenRecordingGranted {
-                try? await Task.sleep(for: .milliseconds(500))
+        .task(id: checkingScreenRecording) {
+            guard checkingScreenRecording else { return }
+            defer { checkingScreenRecording = false }
+            // System Settings can grant access after the request has returned false.
+            for _ in 0..<60 {
                 screenRecordingGranted = CGPreflightScreenCaptureAccess()
+                if screenRecordingGranted { return }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
     }
